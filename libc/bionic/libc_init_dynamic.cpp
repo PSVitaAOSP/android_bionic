@@ -49,6 +49,8 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <elf.h>
+#include <link.h>
+#include <sys/auxv.h>
 #include "libc_init_common.h"
 
 #include "private/bionic_globals.h"
@@ -60,6 +62,47 @@ extern "C" {
   extern void netdClientInit(void);
   extern int __cxa_atexit(void (*)(void *), void *, void *);
 };
+
+// The executable's .fini_array, from its DT_FINI_ARRAY. crtbegin's -1 and
+// crtend's 0 entries only delimit it if every input's entries sit between the
+// two; lld appends the objects that LTO generates after all regular inputs.
+static void (**g_exe_fini_array)();
+static size_t g_exe_fini_array_count;
+
+static void find_exe_fini_array() {
+  const ElfW(Phdr)* phdr = reinterpret_cast<const ElfW(Phdr)*>(getauxval(AT_PHDR));
+  size_t phnum = getauxval(AT_PHNUM);
+  ElfW(Addr) bias = 0;
+  const ElfW(Phdr)* dynamic = nullptr;
+  for (size_t i = 0; i < phnum; ++i) {
+    if (phdr[i].p_type == PT_PHDR) {
+      bias = reinterpret_cast<ElfW(Addr)>(phdr) - phdr[i].p_vaddr;
+    } else if (phdr[i].p_type == PT_DYNAMIC) {
+      dynamic = &phdr[i];
+    }
+  }
+  if (dynamic == nullptr) {
+    return;
+  }
+  for (const ElfW(Dyn)* d = reinterpret_cast<const ElfW(Dyn)*>(bias + dynamic->p_vaddr);
+       d->d_tag != DT_NULL; ++d) {
+    if (d->d_tag == DT_FINI_ARRAY) {
+      g_exe_fini_array = reinterpret_cast<void (**)()>(bias + d->d_un.d_ptr);
+    } else if (d->d_tag == DT_FINI_ARRAYSZ) {
+      g_exe_fini_array_count = d->d_un.d_val / sizeof(ElfW(Addr));
+    }
+  }
+}
+
+// Destructors run in reverse order; crtbegin's -1 and crtend's 0 are skipped.
+static void call_exe_fini_array(void*) {
+  for (size_t i = g_exe_fini_array_count; i > 0; --i) {
+    void (*f)() = g_exe_fini_array[i - 1];
+    if (f != nullptr && reinterpret_cast<uintptr_t>(f) != static_cast<uintptr_t>(-1)) {
+      f();
+    }
+  }
+}
 
 // We need a helper function for __libc_preinit because compiling with LTO may
 // inline functions requiring a stack protector check, but __stack_chk_guard is
@@ -117,7 +160,10 @@ __noreturn void __libc_init(void* raw_args,
   // The executable may have its own destructors listed in its .fini_array
   // so we need to ensure that these are called when the program exits
   // normally.
-  if (structors->fini_array) {
+  find_exe_fini_array();
+  if (g_exe_fini_array != nullptr && g_exe_fini_array_count > 0) {
+    __cxa_atexit(call_exe_fini_array, NULL, NULL);
+  } else if (structors->fini_array) {
     __cxa_atexit(__libc_fini,structors->fini_array,NULL);
   }
 

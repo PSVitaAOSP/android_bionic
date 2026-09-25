@@ -46,10 +46,40 @@
 
 extern "C" int __cxa_atexit(void (*)(void *), void *, void *);
 
-static void call_array(void(**list)()) {
-  // First element is -1, list is null-terminated
-  while (*++list) {
-    (*list)();
+// The executable's structor arrays, as the linker bounds them. crtbegin's -1
+// and crtend's 0 entries only delimit them if every input's entries sit
+// between the two; lld appends the objects that LTO generates after all
+// regular inputs, so their constructors would come after crtend's 0 (as
+// upstream bionic does, use the linker's bounds and skip the markers).
+typedef void (*structor_t)();
+extern "C" {
+extern structor_t __preinit_array_start[] __attribute__((visibility("hidden")));
+extern structor_t __preinit_array_end[] __attribute__((visibility("hidden")));
+extern structor_t __init_array_start[] __attribute__((visibility("hidden")));
+extern structor_t __init_array_end[] __attribute__((visibility("hidden")));
+extern structor_t __fini_array_start[] __attribute__((visibility("hidden")));
+extern structor_t __fini_array_end[] __attribute__((visibility("hidden")));
+}
+
+static bool is_marker(structor_t f) {
+  return f == nullptr || reinterpret_cast<uintptr_t>(f) == static_cast<uintptr_t>(-1);
+}
+
+static void call_array(structor_t* start, structor_t* end) {
+  for (; start < end; ++start) {
+    if (!is_marker(*start)) {
+      (*start)();
+    }
+  }
+}
+
+// Destructors run in reverse order.
+static void call_fini_array(void*) {
+  for (structor_t* p = __fini_array_end; p > __fini_array_start;) {
+    structor_t f = *--p;
+    if (!is_marker(f)) {
+      f();
+    }
   }
 }
 
@@ -97,14 +127,16 @@ __noreturn void __libc_init(void* raw_args,
   // Several Linux ABIs don't pass the onexit pointer, and the ones that
   // do never use it.  Therefore, we ignore it.
 
-  call_array(structors->preinit_array);
-  call_array(structors->init_array);
+  // structors (crtbegin's markers) is unused: see call_array.
+  (void)structors;
+  call_array(__preinit_array_start, __preinit_array_end);
+  call_array(__init_array_start, __init_array_end);
 
   // The executable may have its own destructors listed in its .fini_array
   // so we need to ensure that these are called when the program exits
   // normally.
-  if (structors->fini_array != NULL) {
-    __cxa_atexit(__libc_fini,structors->fini_array,NULL);
+  if (__fini_array_end > __fini_array_start) {
+    __cxa_atexit(call_fini_array, NULL, NULL);
   }
 
   exit(slingshot(args.argc, args.argv, args.envp));
