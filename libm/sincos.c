@@ -40,10 +40,13 @@ void sincos(double x, double* p_sin, double* p_cos) {
   *p_cos = cos(x);
 }
 
+#if !defined(__arm__)
+// On arm, sincosf comes from arm-optimized-routines (see Android.bp).
 void sincosf(float x, float* p_sinf, float* p_cosf) {
   *p_sinf = sinf(x);
   *p_cosf = cosf(x);
 }
+#endif
 
 void sincosl(long double x, long double* p_sinl, long double* p_cosl) {
   *p_sinl = sinl(x);

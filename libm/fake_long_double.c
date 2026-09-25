@@ -41,5 +41,8 @@ long double roundl(long double a1) { return round(a1); }
 #endif // __LP64__
 
 // FreeBSD doesn't have ld128 implementations of powl or tgammal, so both LP32 and LP64 need these.
+// On arm, arm-optimized-routines' pow.c already defines powl (long double is double there).
+#if !defined(__arm__)
 long double powl(long double x, long double y) { return pow(x, y); }
+#endif
 long double tgammal(long double x) { return tgamma(x); }

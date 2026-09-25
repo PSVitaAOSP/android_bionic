@@ -283,6 +283,28 @@ cc_library {
             srcs: [
                 "arm/fenv.c",
             ],
+            // ARM's optimized-routines (as AOSP uses since Android 10/11):
+            // exp, exp2, log, log2, pow and their float versions, and
+            // sinf, cosf, sincosf. Faster and at least as accurate
+            // (< 1 ULP) as the FreeBSD code they replace. They also provide
+            // expl, exp2l, logl, log2l and powl, since long double is double
+            // here; sincos.c and fake_long_double.c leave sincosf and powl
+            // to them on arm.
+            whole_static_libs: ["libarm-optimized-routines-math"],
+            exclude_srcs: [
+                "upstream-freebsd/lib/msun/src/e_exp.c",
+                "upstream-freebsd/lib/msun/src/e_expf.c",
+                "upstream-freebsd/lib/msun/src/e_log.c",
+                "upstream-freebsd/lib/msun/src/e_logf.c",
+                "upstream-freebsd/lib/msun/src/e_log2.c",
+                "upstream-freebsd/lib/msun/src/e_log2f.c",
+                "upstream-freebsd/lib/msun/src/e_pow.c",
+                "upstream-freebsd/lib/msun/src/e_powf.c",
+                "upstream-freebsd/lib/msun/src/s_cosf.c",
+                "upstream-freebsd/lib/msun/src/s_exp2.c",
+                "upstream-freebsd/lib/msun/src/s_exp2f.c",
+                "upstream-freebsd/lib/msun/src/s_sinf.c",
+            ],
             armv7_a_neon: {
                 srcs: [
                     "arm/sqrt.S",
