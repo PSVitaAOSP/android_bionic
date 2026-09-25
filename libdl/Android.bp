@@ -46,6 +46,10 @@ cc_library {
     },
     srcs: ["libdl.c", "libdl_cfi.cpp"],
     cflags: [
+        // Runtime library: code generation can add calls into it after LTO
+        // (libcalls, __stack_chk_fail, _Unwind_Resume), and lld cannot pull
+        // bitcode archive members in then. Keep it native.
+        "-fno-lto",
         "-Wall",
         "-Wextra",
         "-Wunused",
