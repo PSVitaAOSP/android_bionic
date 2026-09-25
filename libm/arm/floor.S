@@ -32,6 +32,10 @@
 #include <float.h>
 #include <private/bionic_asm.h>
 
+// ARM (A32) code: it uses conditional instructions outside IT blocks, and
+// libm itself is now built as Thumb-2 (the platform default).
+    .arm
+
 ENTRY(floor)    /* x in r0, r1 */
 
         and             r3, r1, #0x80000000     /* sign(x) */
