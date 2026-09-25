@@ -1622,14 +1622,7 @@ cc_library_static {
         },
     },
     name: "libc_aeabi",
-    cflags: [
-        "-fno-builtin",
-        // The __aeabi_* names exist only as .symver aliases in top-level asm.
-        // As ThinLTO bitcode lld gives them no symbol type, so it would not
-        // interwork calls to them in static executables (adbd, init: "R_ARM_THM_CALL
-        // to non STT_FUNC symbol: __aeabi_memcpy"). A real object keeps STT_FUNC.
-        "-fno-lto",
-    ],
+    cflags: ["-fno-builtin"],
 }
 
 // ========================================================
