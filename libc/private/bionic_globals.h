@@ -43,6 +43,19 @@ struct libc_globals {
 
 __LIBC_HIDDEN__ extern WriteProtected<libc_globals> __libc_globals;
 
+#include "private/bionic_elf_tls.h"
+
+// State the dynamic linker and libc.so share: the linker owns it and passes it to libc.so in
+// the KernelArgumentBlock (a static executable's libc owns its own).
+struct libc_shared_globals {
+  TlsModules tls_modules;
+  StaticTlsLayout static_tls_layout;
+  // libc.so's copy of the TLS generation, which the linker advances with its own.
+  _Atomic(size_t)* generation_libc_so = nullptr;
+};
+
+__LIBC_HIDDEN__ libc_shared_globals* __libc_shared_globals();
+
 class KernelArgumentBlock;
 __LIBC_HIDDEN__ void __libc_init_malloc(libc_globals* globals);
 __LIBC_HIDDEN__ void __libc_init_setjmp_cookie(libc_globals* globals, KernelArgumentBlock& args);

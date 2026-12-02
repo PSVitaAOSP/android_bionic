@@ -30,6 +30,8 @@ struct abort_msg_t;
 // of memory containing argc, the argv array, the environment variable array,
 // and the array of ELF aux vectors. This class breaks that block up into its
 // constituents for easy access.
+struct libc_shared_globals;
+
 class KernelArgumentBlock {
  public:
   KernelArgumentBlock(void* raw_args) {
@@ -66,6 +68,9 @@ class KernelArgumentBlock {
   ElfW(auxv_t)* auxv;
 
   abort_msg_t** abort_message_ptr;
+
+  // The linker's, for libc.so (bionic_globals.h).
+  libc_shared_globals* shared_globals = nullptr;
 
  private:
   DISALLOW_COPY_AND_ASSIGN(KernelArgumentBlock);

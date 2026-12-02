@@ -37,6 +37,8 @@
 
 #include <async_safe/log.h>
 
+#include "private/bionic_elf_tls.h"
+#include "private/bionic_globals.h"
 #include "private/bionic_macros.h"
 #include "private/bionic_prctl.h"
 #include "private/bionic_ssp.h"
@@ -50,11 +52,12 @@ void __init_user_desc(struct user_desc*, bool, void*);
 #endif
 
 // This code is used both by each new pthread and the code that initializes the main thread.
-bool __init_tls(pthread_internal_t* thread) {
-  // Slot 0 must point to itself. The x86 Linux kernel reads the TLS from %fs:0.
-  thread->tls[TLS_SLOT_SELF] = thread->tls;
-  thread->tls[TLS_SLOT_THREAD_ID] = thread;
+void __init_tcb(bionic_tcb* tcb, pthread_internal_t* thread) {
+  tcb->tls_slot(TLS_SLOT_THREAD_ID) = thread;
+  __init_tcb_dtv(tcb);
+}
 
+bool __init_bionic_tls(pthread_internal_t* thread) {
   // Add a guard page before and after.
   size_t allocation_size = BIONIC_TLS_SIZE + 2 * PAGE_SIZE;
   void* allocation = mmap(nullptr, allocation_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -79,9 +82,9 @@ bool __init_tls(pthread_internal_t* thread) {
   return true;
 }
 
-void __init_thread_stack_guard(pthread_internal_t* thread) {
+void __init_tcb_stack_guard(bionic_tcb* tcb) {
   // GCC looks in the TLS for the stack guard on x86, so copy it there from our global.
-  thread->tls[TLS_SLOT_STACK_GUARD] = reinterpret_cast<void*>(__stack_chk_guard);
+  tcb->tls_slot(TLS_SLOT_STACK_GUARD) = reinterpret_cast<void*>(__stack_chk_guard);
 }
 
 void __init_alternate_signal_stack(pthread_internal_t* thread) {
@@ -163,27 +166,51 @@ static void* __create_thread_mapped_space(size_t mmap_size, size_t stack_guard_s
   return space;
 }
 
-static int __allocate_thread(pthread_attr_t* attr, pthread_internal_t** threadp, void** child_stack) {
+static int __allocate_thread(pthread_attr_t* attr, pthread_internal_t** threadp, void** child_stack,
+                             bionic_tcb** tcbp) {
+  const StaticTlsLayout& layout = __libc_shared_globals()->static_tls_layout;
   size_t mmap_size;
   uint8_t* stack_top;
+  uint8_t* static_tls;
+  void* static_tls_mmap = nullptr;
+  size_t static_tls_mmap_size = 0;
 
   if (attr->stack_base == NULL) {
-    // The caller didn't provide a stack, so allocate one.
+    // The caller didn't provide a stack, so allocate one, with the static TLS block at its top.
     // Make sure the stack size and guard size are multiples of PAGE_SIZE.
-    mmap_size = BIONIC_ALIGN(attr->stack_size + sizeof(pthread_internal_t), PAGE_SIZE);
+    mmap_size = BIONIC_ALIGN(attr->stack_size + sizeof(pthread_internal_t) + 16 + layout.size() +
+                             layout.alignment(), PAGE_SIZE);
     attr->guard_size = BIONIC_ALIGN(attr->guard_size, PAGE_SIZE);
     attr->stack_base = __create_thread_mapped_space(mmap_size, attr->guard_size);
     if (attr->stack_base == NULL) {
       return EAGAIN;
     }
     stack_top = reinterpret_cast<uint8_t*>(attr->stack_base) + mmap_size;
+    static_tls = reinterpret_cast<uint8_t*>(
+        (reinterpret_cast<uintptr_t>(stack_top) - layout.size()) & ~(layout.alignment() - 1));
+    stack_top = static_tls;
   } else {
     // Remember the mmap size is zero and we don't need to free it.
     mmap_size = 0;
     stack_top = reinterpret_cast<uint8_t*>(attr->stack_base) + attr->stack_size;
+
+    // The static TLS block gets its own mapping (the layout's alignment is at most a page).
+    static_tls_mmap_size = BIONIC_ALIGN(layout.size(), PAGE_SIZE);
+    static_tls_mmap = mmap(nullptr, static_tls_mmap_size, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (static_tls_mmap == MAP_FAILED) {
+      async_safe_format_log(ANDROID_LOG_WARN, "libc",
+                            "pthread_create failed: couldn't allocate static TLS: %s",
+                            strerror(errno));
+      return EAGAIN;
+    }
+    prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, static_tls_mmap, static_tls_mmap_size,
+          "bionic static TLS");
+    static_tls = static_cast<uint8_t*>(static_tls_mmap);
   }
 
   // Mapped space(or user allocated stack) is used for:
+  //   static TLS (mapped space only)
   //   pthread_internal_t
   //   thread stack (including guard page)
 
@@ -200,15 +227,23 @@ static int __allocate_thread(pthread_attr_t* attr, pthread_internal_t** threadp,
   attr->stack_size = stack_top - reinterpret_cast<uint8_t*>(attr->stack_base);
 
   thread->mmap_size = mmap_size;
+  thread->static_tls_mmap = static_tls_mmap;
+  thread->static_tls_mmap_size = static_tls_mmap_size;
   thread->attr = *attr;
-  if (!__init_tls(thread)) {
+  if (!__init_bionic_tls(thread)) {
     if (thread->mmap_size != 0) munmap(thread->attr.stack_base, thread->mmap_size);
+    if (static_tls_mmap_size != 0) munmap(static_tls_mmap, static_tls_mmap_size);
     return EAGAIN;
   }
-  __init_thread_stack_guard(thread);
+
+  __init_static_tls(static_tls);
+  bionic_tcb* tcb = reinterpret_cast<bionic_tcb*>(static_tls + layout.offset_bionic_tcb());
+  __init_tcb(tcb, thread);
+  __init_tcb_stack_guard(tcb);
 
   *threadp = thread;
   *child_stack = stack_top;
+  *tcbp = tcb;
   return 0;
 }
 
@@ -250,7 +285,8 @@ int pthread_create(pthread_t* thread_out, pthread_attr_t const* attr,
 
   pthread_internal_t* thread = NULL;
   void* child_stack = NULL;
-  int result = __allocate_thread(&thread_attr, &thread, &child_stack);
+  bionic_tcb* tcb = NULL;
+  int result = __allocate_thread(&thread_attr, &thread, &child_stack, &tcb);
   if (result != 0) {
     return result;
   }
@@ -271,7 +307,7 @@ int pthread_create(pthread_t* thread_out, pthread_attr_t const* attr,
 
   int flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM |
       CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
-  void* tls = reinterpret_cast<void*>(thread->tls);
+  void* tls = reinterpret_cast<void*>(tcb->thread_pointer());
 #if defined(__i386__)
   // On x86 (but not x86-64), CLONE_SETTLS takes a pointer to a struct user_desc rather than
   // a pointer to the TLS itself.
@@ -286,6 +322,9 @@ int pthread_create(pthread_t* thread_out, pthread_attr_t const* attr,
     // be unblocked, but we're about to unmap the memory the mutex is stored in, so this serves as a
     // reminder that you can't rewrite this function to use a ScopedPthreadMutexLocker.
     thread->startup_handshake_lock.unlock();
+    if (thread->static_tls_mmap_size != 0) {
+      munmap(thread->static_tls_mmap, thread->static_tls_mmap_size);
+    }
     if (thread->mmap_size != 0) {
       munmap(thread->attr.stack_base, thread->mmap_size);
     }

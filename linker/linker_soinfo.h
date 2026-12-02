@@ -31,9 +31,11 @@
 
 #include <link.h>
 
+#include <memory>
 #include <string>
 
 #include "linker_namespaces.h"
+#include "private/bionic_elf_tls.h"
 
 #define FLAG_LINKED           0x00000001
 #define FLAG_EXE              0x00000004 // The main executable
@@ -85,6 +87,11 @@ class VersionTracker;
 #if defined(__work_around_b_24465209__)
 #define SOINFO_NAME_LEN 128
 #endif
+
+struct soinfo_tls {
+  TlsSegment segment;
+  size_t module_id = kTlsUninitializedModuleId;
+};
 
 struct soinfo {
 #if defined(__work_around_b_24465209__)
@@ -272,6 +279,9 @@ struct soinfo {
   void generate_handle();
   void* to_handle();
 
+  // The PT_TLS segment and its module ID, if the library has one.
+  soinfo_tls* get_tls() const { return tls_.get(); }
+
  private:
   bool elf_lookup(SymbolName& symbol_name, const version_info* vi, uint32_t* symbol_index) const;
   ElfW(Sym)* elf_addr_lookup(const void* addr);
@@ -336,6 +346,8 @@ struct soinfo {
   android_namespace_t* primary_namespace_;
   android_namespace_list_t secondary_namespaces_;
   uintptr_t handle_;
+
+  std::unique_ptr<soinfo_tls> tls_;
 
   friend soinfo* get_libdl_info(const char* linker_path, const link_map& linker_map);
 };

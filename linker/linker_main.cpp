@@ -31,6 +31,7 @@
 #include "linker_debug.h"
 #include "linker_cfi.h"
 #include "linker_gdb_support.h"
+#include "linker_tls.h"
 #include "linker_globals.h"
 #include "linker_phdr.h"
 #include "linker_utils.h"
@@ -211,6 +212,9 @@ static char kLinkerPath[] = "/system/bin/linker";
 static ElfW(Addr) __linker_init_post_relocation(KernelArgumentBlock& args) {
   ProtectedDataGuard guard;
 
+  // libc.so takes the TLS modules and layout from here.
+  args.shared_globals = __libc_shared_globals();
+
 #if TIMING
   struct timeval t0, t1;
   gettimeofday(&t0, 0);
@@ -358,6 +362,8 @@ static ElfW(Addr) __linker_init_post_relocation(KernelArgumentBlock& args) {
     }
   }
 
+  linker_setup_exe_static_tls(g_argv[0]);
+
   // Load ld_preloads and dependencies.
   std::vector<const char*> needed_library_name_list;
   size_t ld_preloads_count = 0;
@@ -406,6 +412,10 @@ static ElfW(Addr) __linker_init_post_relocation(KernelArgumentBlock& args) {
   }
 
   add_vdso(args);
+
+  // Every library loaded with the executable has its static TLS: the main thread's block.
+  linker_finalize_static_tls();
+  __libc_init_main_thread_final();
 
   if (!get_cfi_shadow()->InitialLinkDone(solist)) {
     async_safe_fatal("CANNOT LINK EXECUTABLE \"%s\": %s", g_argv[0], linker_get_error_buffer());

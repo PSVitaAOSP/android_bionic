@@ -34,11 +34,14 @@
 #include <sys/mman.h>
 
 #include "pthread_internal.h"
+#include "private/bionic_elf_tls.h"
+#include "private/kernel_sigset_t.h"
 
 extern "C" __noreturn void _exit_with_stack_teardown(void*, size_t);
 extern "C" __noreturn void __exit(int);
 extern "C" int __set_tid_address(int*);
 extern "C" void __cxa_thread_finalize();
+extern "C" int __rt_sigprocmask(int, const kernel_sigset_t*, kernel_sigset_t*, size_t);
 
 /* CAVEAT: our implementation of pthread_cleanup_push/pop doesn't support C++ exceptions
  *         and thread cancelation
@@ -92,6 +95,13 @@ void pthread_exit(void* return_value) {
     thread->alternate_signal_stack = NULL;
   }
 
+  // We don't want to take a signal after freeing the dynamic TLS or unmapping the stack.
+  kernel_sigset_t mask;
+  mask.fill();
+  __rt_sigprocmask(SIG_SETMASK, &mask, nullptr, sizeof(mask));
+
+  __free_dynamic_tls(__get_bionic_tcb());
+
   // Unmap the bionic TLS, including guard pages.
   void* allocation = reinterpret_cast<char*>(thread->bionic_tls) - PAGE_SIZE;
   munmap(allocation, BIONIC_TLS_SIZE + 2 * PAGE_SIZE);
@@ -114,14 +124,12 @@ void pthread_exit(void* return_value) {
     if (thread->mmap_size != 0) {
       // We need to free mapped space for detached threads when they exit.
       // That's not something we can do in C.
-
-      // We don't want to take a signal after we've unmapped the stack.
-      // That's one last thing we can handle in C.
-      sigset_t mask;
-      sigfillset(&mask);
-      sigprocmask(SIG_SETMASK, &mask, NULL);
-
       _exit_with_stack_teardown(thread->attr.stack_base, thread->mmap_size);
+    }
+    if (thread->static_tls_mmap_size != 0) {
+      // The caller's stack stays; the static TLS block, which errno lives in, goes with the
+      // exit.
+      _exit_with_stack_teardown(thread->static_tls_mmap, thread->static_tls_mmap_size);
     }
   }
 

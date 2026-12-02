@@ -23,6 +23,7 @@ cc_binary {
         "linker_cfi.cpp",
         "linker_config.cpp",
         "linker_gdb_support.cpp",
+        "linker_tls.cpp",
         "linker_globals.cpp",
         "linker_libc_support.c",
         "linker_libcxx_support.cpp",

@@ -32,8 +32,18 @@
 #include "private/bionic_arc4random.h"
 #include "private/bionic_auxv.h"
 #include "private/bionic_globals.h"
+#include "private/bionic_elf_tls.h"
+#include "private/bionic_macros.h"
+#include "private/bionic_page.h"
+#include "private/bionic_prctl.h"
 #include "private/bionic_ssp.h"
 #include "pthread_internal.h"
+
+#include <async_safe/log.h>
+#include <errno.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
 
 extern "C" int __set_tls(void* ptr);
 extern "C" int __set_tid_address(int* tid_address);
@@ -58,19 +68,26 @@ void __libc_init_global_stack_chk_guard(KernelArgumentBlock& args) {
 // -fno-stack-protector because it's responsible for setting up the main
 // thread's TLS (which stack protector relies on).
 
+static pthread_internal_t main_thread;
+
+// The main thread's TCB until its static TLS block exists.
+static bionic_tcb main_thread_bootstrap_tcb;
+
 void __libc_init_main_thread(KernelArgumentBlock& args) {
   __libc_auxv = args.auxv;
 #if defined(__i386__)
   __libc_init_sysinfo(args);
 #endif
 
-  static pthread_internal_t main_thread;
-
   // The -fstack-protector implementation uses TLS, so make sure that's
   // set up before we call any function that might get a stack check inserted.
   // TLS also needs to be set up before errno (and therefore syscalls) can be used.
-  __set_tls(main_thread.tls);
-  if (!__init_tls(&main_thread)) async_safe_fatal("failed to initialize TLS: %s", strerror(errno));
+  bionic_tcb* tcb = &main_thread_bootstrap_tcb;
+  __init_tcb(tcb, &main_thread);
+  __set_tls(tcb->thread_pointer());
+  if (!__init_bionic_tls(&main_thread)) {
+    async_safe_fatal("failed to initialize TLS: %s", strerror(errno));
+  }
 
   // Tell the kernel to clear our tid field when we exit, so we're like any other pthread.
   // As a side-effect, this tells us our pid (which is the same as the main thread's tid).
@@ -92,13 +109,32 @@ void __libc_init_main_thread(KernelArgumentBlock& args) {
   // before we initialize the TLS. Dynamic executables will initialize their copy of the global
   // stack protector from the one in the main thread's TLS.
   __libc_init_global_stack_chk_guard(args);
-  __init_thread_stack_guard(&main_thread);
+  __init_tcb_stack_guard(tcb);
 
   __init_thread(&main_thread);
 
   // Store a pointer to the kernel argument block in a TLS slot to be
   // picked up by the libc constructor.
-  main_thread.tls[TLS_SLOT_BIONIC_PREINIT] = &args;
+  tcb->tls_slot(TLS_SLOT_BIONIC_PREINIT) = &args;
 
   __init_alternate_signal_stack(&main_thread);
+}
+
+// The main thread's static TLS block: the executable's segment and those of the libraries loaded
+// with it, after the TCB, whose slots move from the bootstrap one.
+void __libc_init_main_thread_final() {
+  const StaticTlsLayout& layout = __libc_shared_globals()->static_tls_layout;
+  size_t mmap_size = BIONIC_ALIGN(layout.size(), PAGE_SIZE);
+  void* static_tls = mmap(nullptr, mmap_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
+                          -1, 0);
+  if (static_tls == MAP_FAILED) {
+    async_safe_fatal("failed to mmap main thread static TLS: %s", strerror(errno));
+  }
+  prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, static_tls, mmap_size, "bionic static TLS");
+
+  __init_static_tls(static_tls);
+  bionic_tcb* tcb = reinterpret_cast<bionic_tcb*>(static_cast<char*>(static_tls) +
+                                                  layout.offset_bionic_tcb());
+  *tcb = main_thread_bootstrap_tcb;
+  __set_tls(tcb->thread_pointer());
 }

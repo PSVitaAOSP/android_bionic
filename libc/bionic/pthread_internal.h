@@ -100,7 +100,10 @@ class pthread_internal_t {
 
   thread_local_dtor* thread_local_dtors;
 
-  void* tls[BIONIC_TLS_SLOTS];
+  // The static TLS block's own mapping, for a stack the caller gave (0: none, or in the
+  // stack's mapping).
+  void* static_tls_mmap;
+  size_t static_tls_mmap_size;
 
   pthread_key_data_t key_data[BIONIC_PTHREAD_KEY_COUNT];
 
@@ -115,8 +118,9 @@ class pthread_internal_t {
 };
 
 __LIBC_HIDDEN__ int __init_thread(pthread_internal_t* thread);
-__LIBC_HIDDEN__ bool __init_tls(pthread_internal_t* thread);
-__LIBC_HIDDEN__ void __init_thread_stack_guard(pthread_internal_t* thread);
+__LIBC_HIDDEN__ bool __init_bionic_tls(pthread_internal_t* thread);
+__LIBC_HIDDEN__ void __init_tcb(bionic_tcb* tcb, pthread_internal_t* thread);
+__LIBC_HIDDEN__ void __init_tcb_stack_guard(bionic_tcb* tcb);
 __LIBC_HIDDEN__ void __init_alternate_signal_stack(pthread_internal_t*);
 
 __LIBC_HIDDEN__ pthread_t           __pthread_internal_add(pthread_internal_t* thread);

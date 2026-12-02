@@ -52,7 +52,37 @@ __BEGIN_DECLS
  ** pre-allocated slot directly for performance reason).
  **/
 
-// Well-known TLS slots. What data goes in which slot is arbitrary unless otherwise noted.
+// Well-known TLS slots, as indices from the thread pointer. What data goes in which slot is
+// arbitrary unless otherwise noted.
+#if defined(__arm__)
+// ELF TLS on ARM (variant 1): the thread pointer points at a TCB that the executable's TLS
+// segment follows, 8 words on from it at the least (bionic_elf_tls.h checks executables).
+// Word 0 holds the DTV; the slots bionic and the platform use keep their indices, and TSAN's
+// sits below the thread pointer.
+enum {
+  TLS_SLOT_TSAN = -1,
+  TLS_SLOT_DTV = 0,
+  TLS_SLOT_THREAD_ID = 1,
+  TLS_SLOT_ERRNO = 2,
+
+  // These two aren't used by bionic itself, but allow the graphics code to
+  // access TLS directly rather than using the pthread API.
+  TLS_SLOT_OPENGL_API = 3,
+  TLS_SLOT_OPENGL = 4,
+
+  // Only used to pass information from the dynamic linker to libc.so when the C library is
+  // loaded; the C runtime init function clears it.
+  TLS_SLOT_BIONIC_PREINIT = TLS_SLOT_OPENGL_API,
+
+  TLS_SLOT_STACK_GUARD = 5,
+  TLS_SLOT_DLERROR = 6,
+
+  // Fast storage for Thread::Current() in ART.
+  TLS_SLOT_ART_THREAD_SELF = 7,
+};
+#define MIN_TLS_SLOT (-1)
+#define MAX_TLS_SLOT 7
+#else
 enum {
   TLS_SLOT_SELF = 0, // The kernel requires this specific slot for x86.
   TLS_SLOT_THREAD_ID,
@@ -79,8 +109,12 @@ enum {
   // state.
   TLS_SLOT_TSAN,
 
-  BIONIC_TLS_SLOTS // Must come last!
+  TLS_SLOT_COUNT_
 };
+#define MIN_TLS_SLOT 0
+#define MAX_TLS_SLOT (TLS_SLOT_COUNT_ - 1)
+#endif
+#define BIONIC_TLS_SLOTS (MAX_TLS_SLOT - MIN_TLS_SLOT + 1)
 
 // ~3 pages.
 struct bionic_tls {
@@ -131,8 +165,25 @@ struct bionic_tls {
 __END_DECLS
 
 #if defined(__cplusplus)
+class pthread_internal_t;
+
+// The thread control block: the slots, with the thread pointer at slot 0.
+struct bionic_tcb {
+  void* raw_slots_storage[BIONIC_TLS_SLOTS];
+
+  void*& tls_slot(int tpindex) { return raw_slots_storage[tpindex - MIN_TLS_SLOT]; }
+  void** thread_pointer() { return &raw_slots_storage[-MIN_TLS_SLOT]; }
+};
+
+static inline bionic_tcb* __get_bionic_tcb() {
+  return reinterpret_cast<bionic_tcb*>(&__get_tls()[MIN_TLS_SLOT]);
+}
+
 class KernelArgumentBlock;
+// The main thread, on a bootstrap TCB until __libc_init_main_thread_final.
 extern void __libc_init_main_thread(KernelArgumentBlock&);
+// The main thread's static TLS block, once its layout is finished.
+__LIBC_HIDDEN__ extern void __libc_init_main_thread_final();
 #endif
 
 #endif /* __BIONIC_PRIVATE_BIONIC_TLS_H_ */

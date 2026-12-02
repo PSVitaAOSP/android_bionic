@@ -26,6 +26,7 @@
  * SUCH DAMAGE.
  */
 
+#include <stdatomic.h>
 #include <android/api-level.h>
 #include <elf.h>
 #include <errno.h>
@@ -36,9 +37,12 @@
 #include <sys/auxv.h>
 #include <sys/mman.h>
 
+#include <async_safe/log.h>
+
 #include "libc_init_common.h"
 #include "pthread_internal.h"
 
+#include "private/bionic_elf_tls.h"
 #include "private/bionic_globals.h"
 #include "private/bionic_page.h"
 #include "private/bionic_tls.h"
@@ -108,15 +112,58 @@ static void apply_gnu_relro() {
 // The 'structors' parameter contains pointers to various initializer
 // arrays that must be run before the program's 'main' routine is launched.
 
+// A static executable's (and the linker's) own: the linker passes its copy to libc.so.
+static libc_shared_globals g_shared_globals;
+
+libc_shared_globals* __libc_shared_globals() {
+  return &g_shared_globals;
+}
+
+// A static executable's TLS segment: module 1, in static TLS.
+static TlsModule g_exe_tls_module;
+
+static void layout_static_tls(KernelArgumentBlock& args) {
+  ElfW(Phdr)* phdr_start = reinterpret_cast<ElfW(Phdr)*>(getauxval(AT_PHDR));
+  size_t phdr_ct = getauxval(AT_PHNUM);
+  ElfW(Addr) load_bias = 0;
+  for (size_t i = 0; i < phdr_ct; ++i) {
+    if (phdr_start[i].p_type == PT_PHDR) {
+      load_bias = reinterpret_cast<ElfW(Addr)>(phdr_start) - phdr_start[i].p_vaddr;
+    }
+  }
+
+  StaticTlsLayout& layout = g_shared_globals.static_tls_layout;
+  TlsSegment segment;
+  if (__bionic_get_tls_segment(phdr_start, phdr_ct, load_bias, &segment)) {
+    if (!__bionic_check_tls_alignment(&segment.alignment)) {
+      async_safe_fatal("error: \"%s\": TLS segment alignment is not a power of 2: %zu",
+                       args.argv[0], segment.alignment);
+    }
+    g_exe_tls_module.segment = segment;
+    g_exe_tls_module.static_offset = layout.reserve_exe_segment_and_tcb(&segment, args.argv[0]);
+    g_exe_tls_module.first_generation = kTlsGenerationFirst;
+    // Any non-null value: the module is loaded.
+    g_exe_tls_module.soinfo_ptr = &g_exe_tls_module;
+    g_shared_globals.tls_modules.module_table = &g_exe_tls_module;
+    g_shared_globals.tls_modules.module_count = 1;
+  } else {
+    layout.reserve_exe_segment_and_tcb(nullptr, args.argv[0]);
+  }
+  layout.finish_layout();
+  __libc_tls_generation_copy = atomic_load(&g_shared_globals.tls_modules.generation);
+}
+
 __noreturn void __libc_init(void* raw_args,
                             void (*onexit)(void) __unused,
                             int (*slingshot)(int, char**, char**),
                             structors_array_t const * const structors) {
   KernelArgumentBlock args(raw_args);
   __libc_init_main_thread(args);
+  layout_static_tls(args);
+  __libc_init_main_thread_final();
 
   // Initializing the globals requires TLS to be available for errno.
-  __init_thread_stack_guard(__get_thread());
+  __init_tcb_stack_guard(__get_bionic_tcb());
   __libc_init_globals(args);
 
   __libc_init_AT_SECURE(args);

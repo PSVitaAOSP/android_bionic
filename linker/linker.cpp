@@ -64,6 +64,8 @@
 #include "linker_phdr.h"
 #include "linker_relocs.h"
 #include "linker_reloc_iterators.h"
+#include "linker_tls.h"
+#include "private/bionic_globals.h"
 #include "linker_utils.h"
 
 #include "android-base/strings.h"
@@ -1674,6 +1676,7 @@ bool find_libraries(android_namespace_t* ns,
     if (!si->is_linked() && !si->prelink_image()) {
       return false;
     }
+    register_soinfo_tls(si);
   }
 
   // Step 4: Construct the global group. Note: DF_1_GLOBAL bit of a library is
@@ -1915,6 +1918,7 @@ static void soinfo_unload(soinfo* soinfos[], size_t count) {
 
   while ((si = local_unload_list.pop_front()) != nullptr) {
     notify_gdb_of_unload(si);
+    unregister_soinfo_tls(si);
     get_cfi_shadow()->BeforeUnload(si);
     soinfo_free(si);
   }
@@ -2548,12 +2552,26 @@ static ElfW(Addr) get_addend(ElfW(Rela)* rela, ElfW(Addr) reloc_addr __unused) {
 #else
 static ElfW(Addr) get_addend(ElfW(Rel)* rel, ElfW(Addr) reloc_addr) {
   if (ELFW(R_TYPE)(rel->r_info) == R_GENERIC_RELATIVE ||
-      ELFW(R_TYPE)(rel->r_info) == R_GENERIC_IRELATIVE) {
+      ELFW(R_TYPE)(rel->r_info) == R_GENERIC_IRELATIVE ||
+      ELFW(R_TYPE)(rel->r_info) == R_GENERIC_TLS_DTPREL ||
+      ELFW(R_TYPE)(rel->r_info) == R_GENERIC_TLS_TPREL) {
     return *reinterpret_cast<ElfW(Addr)*>(reloc_addr);
   }
   return 0;
 }
 #endif
+
+static bool is_tls_reloc(ElfW(Word) type) {
+  switch (type) {
+    case R_GENERIC_TLS_DTPMOD:
+    case R_GENERIC_TLS_DTPREL:
+    case R_GENERIC_TLS_TPREL:
+    case R_GENERIC_TLSDESC:
+      return true;
+    default:
+      return false;
+  }
+}
 
 template<typename ElfRelIteratorT>
 bool soinfo::relocate(const VersionTracker& version_tracker, ElfRelIteratorT&& rel_iterator,
@@ -2580,7 +2598,27 @@ bool soinfo::relocate(const VersionTracker& version_tracker, ElfRelIteratorT&& r
     const ElfW(Sym)* s = nullptr;
     soinfo* lsi = nullptr;
 
-    if (sym != 0) {
+    if (sym == 0) {
+      // By convention in ld.bfd and lld, an omitted symbol on a TLS relocation is a reference to
+      // the current module.
+      if (is_tls_reloc(type)) {
+        if (get_tls() == nullptr) {
+          DL_ERR("TLS relocation in \"%s\", which has no TLS segment (idx %zu)",
+                 get_realpath(), idx);
+          return false;
+        }
+        lsi = this;
+      }
+    } else if (ELF_ST_BIND(symtab_[sym].st_info) == STB_LOCAL && is_tls_reloc(type)) {
+      // Gold can reference a TLS symbol through an STB_LOCAL symbol in .dynsym, of STT_SECTION
+      // or STT_TLS type; bionic supports neither.
+      s = &symtab_[sym];
+      sym_name = get_string(s->st_name);
+      DL_ERR("unexpected TLS reference to local symbol \"%s\": "
+             "sym type %d, rel type %u (idx %zu of \"%s\")",
+             sym_name, ELF_ST_TYPE(s->st_info), type, idx, get_realpath());
+      return false;
+    } else {
       sym_name = get_string(symtab_[sym].st_name);
       const version_info* vi = nullptr;
 
@@ -2597,6 +2635,11 @@ bool soinfo::relocate(const VersionTracker& version_tracker, ElfRelIteratorT&& r
         s = &symtab_[sym];
         if (ELF_ST_BIND(s->st_info) != STB_WEAK) {
           DL_ERR("cannot locate symbol \"%s\" referenced by \"%s\"...", sym_name, get_realpath());
+          return false;
+        }
+        if (is_tls_reloc(type)) {
+          DL_ERR("unresolved weak TLS symbol \"%s\" referenced by \"%s\"", sym_name,
+                 get_realpath());
           return false;
         }
 
@@ -2648,7 +2691,25 @@ bool soinfo::relocate(const VersionTracker& version_tracker, ElfRelIteratorT&& r
             DL_ERR("unknown weak reloc type %d @ %p (%zu)", type, rel, idx);
             return false;
         }
+      } else if (is_tls_reloc(type)) {
+        if (ELF_ST_TYPE(s->st_info) != STT_TLS) {
+          DL_ERR("reference to non-TLS symbol \"%s\" from TLS relocation in \"%s\"",
+                 sym_name, get_realpath());
+          return false;
+        }
+        if (lsi->get_tls() == nullptr) {
+          DL_ERR("TLS relocation refers to symbol \"%s\" in solib \"%s\" with no TLS segment",
+                 sym_name, lsi->get_realpath());
+          return false;
+        }
+        // The offset in the module's segment.
+        sym_addr = s->st_value;
       } else { // We got a definition.
+        if (ELF_ST_TYPE(s->st_info) == STT_TLS) {
+          DL_ERR("reference to TLS symbol \"%s\" from non-TLS relocation in \"%s\"",
+                 sym_name, get_realpath());
+          return false;
+        }
 #if !defined(__LP64__)
         // When relocating dso with text_relocation .text segment is
         // not executable. We need to restore elf flags before resolving
@@ -2883,6 +2944,39 @@ bool soinfo::relocate(const VersionTracker& version_tracker, ElfRelIteratorT&& r
                    reloc, sym_addr, rel->r_offset, sym_name);
         *reinterpret_cast<ElfW(Addr)*>(reloc) += sym_addr - rel->r_offset;
         break;
+      case R_GENERIC_TLS_TPREL:
+        count_relocation(kRelocRelative);
+        MARK(rel->r_offset);
+        {
+          // Static TLS: the segment's offset from the thread pointer.
+          const TlsModule& mod = get_tls_module(lsi->get_tls()->module_id);
+          if (mod.static_offset == SIZE_MAX) {
+            DL_ERR("TLS symbol \"%s\" in dlopened \"%s\" referenced from \"%s\" using IE access model",
+                   sym_name, lsi->get_realpath(), get_realpath());
+            return false;
+          }
+          const size_t tls_tp_base = __libc_shared_globals()->static_tls_layout.offset_thread_pointer();
+          ElfW(Addr) tpoff = mod.static_offset - tls_tp_base + sym_addr + addend;
+          TRACE_TYPE(RELO, "RELO TLS_TPREL %08x <- %08x %s", reloc, tpoff, sym_name);
+          *reinterpret_cast<ElfW(Addr)*>(reloc) = tpoff;
+        }
+        break;
+      case R_GENERIC_TLS_DTPMOD:
+        count_relocation(kRelocRelative);
+        MARK(rel->r_offset);
+        TRACE_TYPE(RELO, "RELO TLS_DTPMOD %08x <- %zu %s", reloc, lsi->get_tls()->module_id,
+                   sym_name);
+        *reinterpret_cast<ElfW(Addr)*>(reloc) = lsi->get_tls()->module_id;
+        break;
+      case R_GENERIC_TLS_DTPREL:
+        count_relocation(kRelocRelative);
+        MARK(rel->r_offset);
+        TRACE_TYPE(RELO, "RELO TLS_DTPREL %08x <- %08x %s", reloc, sym_addr + addend, sym_name);
+        *reinterpret_cast<ElfW(Addr)*>(reloc) = sym_addr + addend;
+        break;
+      case R_GENERIC_TLSDESC:
+        DL_ERR("%s: TLS descriptor relocations are not supported", get_realpath());
+        return false;
       case R_ARM_COPY:
         /*
          * ET_EXEC is not supported so this should not happen.
@@ -2926,6 +3020,20 @@ bool soinfo::prelink_image() {
   /* Extract dynamic section */
   ElfW(Word) dynamic_flags = 0;
   phdr_table_get_dynamic_section(phdr, phnum, load_bias, &dynamic, &dynamic_flags);
+
+  // Extract the TLS segment, if any.
+  TlsSegment tls_segment;
+  if (__bionic_get_tls_segment(phdr, phnum, load_bias, &tls_segment)) {
+    if (!__bionic_check_tls_alignment(&tls_segment.alignment)) {
+      if ((flags_ & FLAG_LINKER) == 0) {
+        DL_ERR("TLS segment alignment in \"%s\" is not a power of 2: %zu",
+               get_realpath(), tls_segment.alignment);
+      }
+      return false;
+    }
+    tls_ = std::make_unique<soinfo_tls>();
+    tls_->segment = tls_segment;
+  }
 
   /* We can't log anything until the linker is relocated */
   bool relocating_linker = (flags_ & FLAG_LINKER) != 0;

@@ -44,6 +44,7 @@
  *   initialized.
  */
 
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,10 +52,14 @@
 #include <elf.h>
 #include <link.h>
 #include <sys/auxv.h>
+
+#include <async_safe/log.h>
+
 #include "libc_init_common.h"
 
 #include "private/bionic_globals.h"
 #include "private/bionic_ssp.h"
+#include "private/bionic_elf_tls.h"
 #include "private/bionic_tls.h"
 #include "private/KernelArgumentBlock.h"
 
@@ -104,6 +109,13 @@ static void call_exe_fini_array(void*) {
   }
 }
 
+// The linker's, from the KernelArgumentBlock.
+static libc_shared_globals* g_shared_globals;
+
+libc_shared_globals* __libc_shared_globals() {
+  return g_shared_globals;
+}
+
 // We need a helper function for __libc_preinit because compiling with LTO may
 // inline functions requiring a stack protector check, but __stack_chk_guard is
 // not initialized at the start of __libc_preinit. __libc_preinit_impl will run
@@ -132,6 +144,12 @@ __attribute__((constructor)) static void __libc_preinit() {
   // Clear the slot so no other initializer sees its value.
   // __libc_init_common() will change the TLS area so the old one won't be accessible anyway.
   *args_slot = NULL;
+
+  // The linker advances our copy of the TLS generation with its own from now on.
+  g_shared_globals = args->shared_globals;
+  if (g_shared_globals == nullptr) async_safe_fatal("libc.so started without the linker's globals");
+  g_shared_globals->generation_libc_so = &__libc_tls_generation_copy;
+  __libc_tls_generation_copy = atomic_load(&g_shared_globals->tls_modules.generation);
 
   // The linker has initialized its copy of the global stack_chk_guard, and filled in the main
   // thread's TLS slot with that value. Initialize the local global stack guard with its value.

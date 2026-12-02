@@ -1316,6 +1316,12 @@ LIBC_O {
     wctrans_l; # introduced=26
 } LIBC_N;
 
+LIBC_Q {
+  global:
+    __aeabi_read_tp;
+    __tls_get_addr;
+} LIBC_O;
+
 LIBC_PRIVATE {
   global:
     ___Unwind_Backtrace; # arm
