@@ -256,8 +256,10 @@ extern "C" void* __tls_get_addr(const TlsIndex* ti) {
   TlsDtv* dtv = __get_tcb_dtv(__get_bionic_tcb());
 
   // The DTV is current when its generation matches; the module's entry is then null only before
-  // the thread's first access.
-  size_t generation = atomic_load(&__libc_tls_generation_copy);
+  // the thread's first access. Relaxed: a module this thread reaches was handed to it by a
+  // dlopen or another thread with an acquire, after which the load reads that module's
+  // generation or a later one (a seq_cst load is a dmb on every call on ARMv7).
+  size_t generation = atomic_load_explicit(&__libc_tls_generation_copy, memory_order_relaxed);
   if (__predict_true(generation == dtv->generation)) {
     void* mod_ptr = dtv->modules[__tls_module_id_to_idx(ti->module_id)];
     if (__predict_true(mod_ptr != nullptr)) {
