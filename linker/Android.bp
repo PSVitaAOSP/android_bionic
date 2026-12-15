@@ -82,6 +82,7 @@ cc_binary {
     ],
 
     cflags: [
+        "-O3",
         "-fno-stack-protector",
         "-Wstrict-overflow=5",
         "-fvisibility=hidden",

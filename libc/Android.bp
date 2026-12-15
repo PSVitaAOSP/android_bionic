@@ -716,6 +716,7 @@ cc_library_static {
     },
 
     cflags: [
+        "-O3",
         "-Wno-sign-compare",
         "-Wno-uninitialized",
         "-Wno-unused-parameter",
