@@ -612,6 +612,7 @@ cc_library_static {
             },
             cortex_a9: {
                 exclude_srcs: [
+                    "upstream-openbsd/lib/libc/string/memchr.c",
                     "upstream-openbsd/lib/libc/string/memmove.c",
                     "upstream-openbsd/lib/libc/string/stpcpy.c",
                     "upstream-openbsd/lib/libc/string/strcat.c",
@@ -963,6 +964,7 @@ cc_library_static {
 
                     "arch-arm/denver/bionic/memmove.S",
                 ],
+                whole_static_libs: ["libarm-optimized-routines-string"],
                 exclude_srcs: [
                     "arch-arm/generic/bionic/memcpy.S",
                     "arch-arm/generic/bionic/memset.S",
