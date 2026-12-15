@@ -941,6 +941,14 @@ cc_library_static {
                 ],
             },
             cortex_a9: {
+                cflags: [
+                    "-DNEON_UNALIGNED_ACCESS",
+                    "-DHAVE_32_BYTE_CACHE_LINE",
+                ],
+                asflags: [
+                    "-DNEON_UNALIGNED_ACCESS",
+                    "-DHAVE_32_BYTE_CACHE_LINE",
+                ],
                 srcs: [
                     "arch-arm/cortex-a9/bionic/memcpy.S",
                     "arch-arm/cortex-a9/bionic/memset.S",
