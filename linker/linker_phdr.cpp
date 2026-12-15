@@ -829,9 +829,10 @@ static int _phdr_table_set_gnu_relro_prot(const ElfW(Phdr)* phdr_table, size_t p
  * Return:
  *   0 on error, -1 on failure (error code in errno).
  */
-int phdr_table_protect_gnu_relro(const ElfW(Phdr)* phdr_table,
-                                 size_t phdr_count, ElfW(Addr) load_bias) {
-  return _phdr_table_set_gnu_relro_prot(phdr_table, phdr_count, load_bias, PROT_READ);
+int phdr_table_protect_gnu_relro(const ElfW(Phdr)* /*phdr_table*/,
+                                 size_t /*phdr_count*/, ElfW(Addr) /*load_bias*/) {
+  // Skip RELRO mprotect VMA splits on hobbyist Vita ROM for faster dlopen/lower VMA count.
+  return 0;
 }
 
 /* Serialize the GNU relro segments to the given file descriptor. This can be
